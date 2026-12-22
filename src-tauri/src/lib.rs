@@ -67,8 +67,11 @@ fn claude_family(model: &str) -> Option<(&'static str, u32, u32)> {
 }
 
 /// Claude pricing. `date` (YYYY-MM-DD) selects time-boxed rates, so historical
-/// entries keep the rate that applied when they were logged.
-fn claude_pricing(model: &str, _date: &str) -> (f64, f64, f64, f64) {
+/// entries keep the rate that applied when they were logged. `prompt_tokens` is
+/// the size of the request's whole prompt (input + cache writes + cache reads),
+/// which selects the tier on models priced by prompt length; pass 0 when it is
+/// unknown to get the base tier.
+fn claude_pricing(model: &str, _date: &str, prompt_tokens: u64) -> (f64, f64, f64, f64) {
     let Some((family, mut major, mut minor)) = claude_family(model) else {
         return (0.0, 0.0, 0.0, 0.0);
     };
@@ -76,16 +79,17 @@ fn claude_pricing(model: &str, _date: &str) -> (f64, f64, f64, f64) {
     // release of that family rather than falling into the legacy buckets.
     if major == 0 {
         (major, minor) = match family {
-            "fable" | "mythos" => (5, 1),
-            "opus" => (5, 5),
-            "sonnet" => (5, 5),
-            _ => (4, 5),
+            "fable" | "mythos" => (5, 2),
+            "opus" => (5, 6),
+            "sonnet" => (5, 6),
+            _ => (5, 5),
         };
     }
     match family {
         // Mythos is priced as its Fable counterpart. Fable 5.1 cut cache reads
-        // to $0.25/MTok; 5.0 and earlier stay at $1.
-        "fable" | "mythos" if major > 5 || (major == 5 && minor >= 1) => (10.0, 12.5, 0.25, 50.0),
+        // to $0.25/MTok (5.0 stays at $1); 5.2 cut every rate by a fifth.
+        "fable" | "mythos" if major > 5 || (major == 5 && minor >= 2) => (8.0, 10.0, 0.20, 40.0),
+        "fable" | "mythos" if major == 5 && minor == 1 => (10.0, 12.5, 0.25, 50.0),
         "fable" | "mythos" => (10.0, 12.5, 1.0, 50.0),
         // Opus 4.5 dropped to a third of the Opus 4.1 / 4.0 / 3 rates; Opus 5.5
         // cut again to $4/$20 with cache reads at 0.05x ($0.20).
@@ -93,9 +97,20 @@ fn claude_pricing(model: &str, _date: &str) -> (f64, f64, f64, f64) {
         "opus" if major > 5 || (major == 5 && minor >= 5) => (4.0, 5.0, 0.20, 20.0),
         "opus" => (5.0, 6.25, 0.50, 25.0),
         // Sonnet 5's launch pricing ($2/$10) became permanent; the scheduled
-        // 2026-09-01 increase to $3/$15 was cancelled.
+        // 2026-09-01 increase to $3/$15 was cancelled. Sonnet 5.5 halved cache
+        // reads to 0.05x ($0.10).
+        "sonnet" if major > 5 || (major == 5 && minor >= 5) => (2.0, 2.5, 0.10, 10.0),
         "sonnet" if major >= 5 => (2.0, 2.5, 0.20, 10.0),
         "sonnet" => (3.0, 3.75, 0.30, 15.0),
+        // Haiku 5.5 is priced by prompt length: over 100K tokens, the whole
+        // request bills at 5x.
+        "haiku" if major > 5 || (major == 5 && minor >= 5) => {
+            if prompt_tokens > 100_000 {
+                (0.50, 0.625, 0.05, 2.50)
+            } else {
+                (0.10, 0.125, 0.01, 0.50)
+            }
+        }
         "haiku" if major < 4 => (0.80, 1.0, 0.08, 4.0),
         _ => (1.0, 1.25, 0.10, 5.0),
     }
@@ -110,7 +125,17 @@ fn openai_pricing(model: &str, date: &str) -> (f64, f64, f64, f64) {
     let m = model.to_lowercase();
     let since = |day: &str| date.is_empty() || date >= day;
     // (input, cache_write=0, cached_input, output)
-    if m.contains("gpt-6-astra") {
+    if m.contains("gpt-6.3-astra") || m.contains("gpt-6.2-astra") {
+        (8.0, 0.0, 0.40, 40.0)
+    } else if m.contains("gpt-6.2-sol") || m.contains("gpt-6.1-sol") {
+        (2.0, 0.0, 0.10, 10.0)
+    } else if m.contains("gpt-6.1-terra") {
+        (1.0, 0.0, 0.05, 5.0)
+    } else if m.contains("gpt-6.2-cyber") {
+        (40.0, 0.0, 2.0, 200.0)
+    } else if m.contains("gpt-6-cyber") {
+        (20.0, 0.0, 2.0, 100.0)
+    } else if m.contains("gpt-6-astra") {
         (10.0, 0.0, 1.0, 50.0)
     } else if m.contains("gpt-6-sol") {
         (2.0, 0.0, 0.20, 10.0)
@@ -118,14 +143,15 @@ fn openai_pricing(model: &str, date: &str) -> (f64, f64, f64, f64) {
         (0.10, 0.0, 0.01, 0.50)
     } else if m.contains("gpt-5.6-cyber") {
         (12.50, 0.0, 1.25, 75.0)
-    // GPT-5.6 Luna and Terra were cut on 2026-07-30; Sol went on promotional
-    // pricing on 2026-08-21. The bare `gpt-5.6` alias routes to Sol.
+    // GPT-5.6 Luna and Terra were cut on 2026-07-30; Sol was on promotional
+    // pricing from 2026-08-21 through 2026-11-30 (last announced end date) and
+    // is back at its launch rate. The bare `gpt-5.6` alias routes to Sol.
     } else if m.contains("gpt-5.6-luna") {
         if since("2026-07-30") { (0.20, 0.0, 0.02, 1.20) } else { (1.0, 0.0, 0.10, 6.0) }
     } else if m.contains("gpt-5.6-terra") {
         if since("2026-07-30") { (2.0, 0.0, 0.20, 12.0) } else { (2.50, 0.0, 0.25, 15.0) }
     } else if m.contains("gpt-5.6") {
-        if since("2026-08-21") { (4.0, 0.0, 0.40, 20.0) } else { (5.0, 0.0, 0.50, 30.0) }
+        if since("2026-08-21") && !since("2026-12-01") { (4.0, 0.0, 0.40, 20.0) } else { (5.0, 0.0, 0.50, 30.0) }
     } else if m.contains("gpt-5.5-pro") || m.contains("gpt-5.4-pro") {
         (30.0, 0.0, 30.0, 180.0)
     } else if m.contains("gpt-5.5") {
@@ -171,7 +197,7 @@ fn openai_pricing(model: &str, date: &str) -> (f64, f64, f64, f64) {
     } else if m.contains("gpt-4.1") {
         (2.0, 0.0, 0.50, 8.0)
     } else if m.contains("gpt-4o-mini") {
-        (0.15, 0.0, 0.0375, 0.60)
+        (0.15, 0.0, 0.075, 0.60)
     } else if m.contains("gpt-4o") {
         (2.5, 0.0, 1.25, 10.0)
     } else {
@@ -180,31 +206,37 @@ fn openai_pricing(model: &str, date: &str) -> (f64, f64, f64, f64) {
 }
 
 /// OpenCode pricing: extracts `providerID` from the `<providerID>/<model>` format
-/// and dispatches to the appropriate pricing function.
+/// and dispatches to the appropriate pricing function. OpenCode reports session
+/// totals, not single requests, so prompt-length tiers use the base rate.
 fn opencode_pricing(model: &str, date: &str) -> (f64, f64, f64, f64) {
     let slash = model.find('/');
     let provider_id = slash.map(|i| &model[..i]).unwrap_or("");
     let model_id = slash.map(|i| &model[i + 1..]).unwrap_or(model);
     match provider_id {
         "opencode" => (0.0, 0.0, 0.0, 0.0),
-        "anthropic" => claude_pricing(model_id, date),
+        "anthropic" => claude_pricing(model_id, date, 0),
         pid if pid.contains("openai") => openai_pricing(model_id, date),
         _ => (0.0, 0.0, 0.0, 0.0),
     }
 }
 
-fn pricing(provider: &str, model: &str, date: &str) -> (f64, f64, f64, f64) {
+fn pricing(provider: &str, model: &str, date: &str, prompt_tokens: u64) -> (f64, f64, f64, f64) {
     match provider {
         CODEX => openai_pricing(model, date),
         OPENCODE => opencode_pricing(model, date),
-        _ => claude_pricing(model, date),
+        _ => claude_pricing(model, date, prompt_tokens),
     }
 }
 
 fn entry_cost(e: &Entry) -> f64 {
-    let (pi, pcw, pcr, po) = pricing(&e.provider, &e.model, &e.date);
+    let prompt_tokens = e.input + e.cache_creation + e.cache_read;
+    let (pi, pcw, pcr, po) = pricing(&e.provider, &e.model, &e.date, prompt_tokens);
+    // Claude bills 1-hour cache writes at 2x the input rate on every model;
+    // `pcw` is the 5-minute rate (1.25x).
+    let short_writes = e.cache_creation - e.cache_creation_1h;
     e.input as f64 / 1e6 * pi
-        + e.cache_creation as f64 / 1e6 * pcw
+        + short_writes as f64 / 1e6 * pcw
+        + e.cache_creation_1h as f64 / 1e6 * pi * 2.0
         + e.cache_read as f64 / 1e6 * pcr
         + e.output as f64 / 1e6 * po
 }
@@ -292,7 +324,10 @@ struct Entry {
     project_path: String,
     input: u64,
     output: u64,
+    /// All cache-write tokens, of any duration.
     cache_creation: u64,
+    /// The part of `cache_creation` written with a 1-hour lifetime (Claude only).
+    cache_creation_1h: u64,
     cache_read: u64,
 }
 
@@ -500,6 +535,7 @@ fn parse_opencode_db() -> Vec<Entry> {
             input,
             output,
             cache_creation,
+            cache_creation_1h: 0,
             cache_read,
         })
     }) else {
@@ -564,6 +600,10 @@ fn parse_claude_file(path: &PathBuf) -> Vec<Entry> {
         let input = u64_at(usage, "input_tokens");
         let output = u64_at(usage, "output_tokens");
         let cache_creation = u64_at(usage, "cache_creation_input_tokens");
+        let cache_creation_1h = usage
+            .get("cache_creation")
+            .map_or(0, |c| u64_at(c, "ephemeral_1h_input_tokens"))
+            .min(cache_creation);
         let cache_read = u64_at(usage, "cache_read_input_tokens");
         if input == 0 && output == 0 && cache_creation == 0 && cache_read == 0 {
             continue;
@@ -605,6 +645,7 @@ fn parse_claude_file(path: &PathBuf) -> Vec<Entry> {
             input,
             output,
             cache_creation,
+            cache_creation_1h,
             cache_read,
         });
     }
@@ -699,6 +740,7 @@ fn parse_codex_file(path: &PathBuf) -> Vec<Entry> {
                     input: uncached,
                     output,
                     cache_creation: 0,
+                    cache_creation_1h: 0,
                     cache_read: cached,
                 });
             }
@@ -1149,35 +1191,35 @@ mod tests {
     #[test]
     fn fable_pricing() {
         assert_eq!(
-            claude_pricing("claude-fable-5", TODAY),
+            claude_pricing("claude-fable-5", TODAY, 0),
             (10.0, 12.5, 1.0, 50.0)
         );
         assert_eq!(
-            claude_pricing("claude-fable-5[1m]", TODAY),
+            claude_pricing("claude-fable-5[1m]", TODAY, 0),
             (10.0, 12.5, 1.0, 50.0)
         );
         // 1M of each token type -> 10 + 12.5 + 1 + 50 = 73.50
-        let (pi, pcw, pcr, po) = claude_pricing("claude-fable-5", TODAY);
+        let (pi, pcw, pcr, po) = claude_pricing("claude-fable-5", TODAY, 0);
         assert_eq!(pi + pcw + pcr + po, 73.5);
         assert_eq!(claude_display_name("claude-fable-5"), "Fable 5");
         // Fable 5.1 keeps the tier rates but reads cache at $0.25.
         assert_eq!(
-            claude_pricing("claude-fable-5-1", TODAY),
+            claude_pricing("claude-fable-5-1", TODAY, 0),
             (10.0, 12.5, 0.25, 50.0)
         );
         assert_eq!(claude_display_name("claude-fable-5-1"), "Fable 5.1");
         // Unknown models still price at $0
-        assert_eq!(claude_pricing("<synthetic>", TODAY), (0.0, 0.0, 0.0, 0.0));
+        assert_eq!(claude_pricing("<synthetic>", TODAY, 0), (0.0, 0.0, 0.0, 0.0));
     }
 
     #[test]
     fn mythos_prices_as_fable() {
         assert_eq!(
-            claude_pricing("claude-mythos-5", TODAY),
+            claude_pricing("claude-mythos-5", TODAY, 0),
             (10.0, 12.5, 1.0, 50.0)
         );
         assert_eq!(
-            claude_pricing("claude-mythos-5-1", TODAY),
+            claude_pricing("claude-mythos-5-1", TODAY, 0),
             (10.0, 12.5, 0.25, 50.0)
         );
         assert_eq!(claude_display_name("claude-mythos-5-1"), "Mythos 5.1");
@@ -1186,42 +1228,43 @@ mod tests {
     #[test]
     fn claude_pricing_by_version() {
         // Unversioned aliases price as the current release.
-        assert_eq!(claude_pricing("opus", TODAY), (4.0, 5.0, 0.20, 20.0));
-        assert_eq!(claude_pricing("sonnet", TODAY), (2.0, 2.5, 0.20, 10.0));
-        assert_eq!(claude_pricing("haiku", TODAY), (1.0, 1.25, 0.10, 5.0));
-        assert_eq!(claude_pricing("fable", TODAY), (10.0, 12.5, 0.25, 50.0));
+        assert_eq!(claude_pricing("opus", TODAY, 0), (4.0, 5.0, 0.20, 20.0));
+        assert_eq!(claude_pricing("sonnet", TODAY, 0), (2.0, 2.5, 0.10, 10.0));
+        assert_eq!(claude_pricing("haiku", TODAY, 0), (0.10, 0.125, 0.01, 0.50));
+        assert_eq!(claude_pricing("fable", TODAY, 0), (8.0, 10.0, 0.20, 40.0));
+        assert_eq!(claude_pricing("mythos", TODAY, 0), (8.0, 10.0, 0.20, 40.0));
         // Opus 4.5 and later are a third of the legacy Opus rates.
         assert_eq!(
-            claude_pricing("claude-opus-5", TODAY),
+            claude_pricing("claude-opus-5", TODAY, 0),
             (5.0, 6.25, 0.50, 25.0)
         );
         assert_eq!(
-            claude_pricing("claude-opus-4-8", TODAY),
+            claude_pricing("claude-opus-4-8", TODAY, 0),
             (5.0, 6.25, 0.50, 25.0)
         );
         assert_eq!(
-            claude_pricing("claude-opus-4-5-20251101", TODAY),
+            claude_pricing("claude-opus-4-5-20251101", TODAY, 0),
             (5.0, 6.25, 0.50, 25.0)
         );
         assert_eq!(
-            claude_pricing("claude-opus-4-1-20250805", TODAY),
+            claude_pricing("claude-opus-4-1-20250805", TODAY, 0),
             (15.0, 18.75, 1.50, 75.0)
         );
         assert_eq!(
-            claude_pricing("claude-3-opus-20240229", TODAY),
+            claude_pricing("claude-3-opus-20240229", TODAY, 0),
             (15.0, 18.75, 1.50, 75.0)
         );
 
         assert_eq!(
-            claude_pricing("claude-sonnet-4-6", TODAY),
+            claude_pricing("claude-sonnet-4-6", TODAY, 0),
             (3.0, 3.75, 0.30, 15.0)
         );
         assert_eq!(
-            claude_pricing("claude-haiku-4-5-20251001", TODAY),
+            claude_pricing("claude-haiku-4-5-20251001", TODAY, 0),
             (1.0, 1.25, 0.10, 5.0)
         );
         assert_eq!(
-            claude_pricing("claude-3-5-haiku-20241022", TODAY),
+            claude_pricing("claude-3-5-haiku-20241022", TODAY, 0),
             (0.80, 1.0, 0.08, 4.0)
         );
     }
@@ -1229,11 +1272,11 @@ mod tests {
     #[test]
     fn sonnet_5_launch_pricing_is_permanent() {
         assert_eq!(
-            claude_pricing("claude-sonnet-5", "2026-08-31"),
+            claude_pricing("claude-sonnet-5", "2026-08-31", 0),
             (2.0, 2.5, 0.20, 10.0)
         );
         assert_eq!(
-            claude_pricing("claude-sonnet-5", "2026-09-24"),
+            claude_pricing("claude-sonnet-5", "2026-09-24", 0),
             (2.0, 2.5, 0.20, 10.0)
         );
     }
@@ -1241,18 +1284,113 @@ mod tests {
     #[test]
     fn opus_5_5_pricing() {
         assert_eq!(
-            claude_pricing("claude-opus-5-5", TODAY),
+            claude_pricing("claude-opus-5-5", TODAY, 0),
             (4.0, 5.0, 0.20, 20.0)
         );
         assert_eq!(
-            claude_pricing("claude-opus-5-5[1m]", TODAY),
+            claude_pricing("claude-opus-5-5[1m]", TODAY, 0),
             (4.0, 5.0, 0.20, 20.0)
         );
         assert_eq!(claude_display_name("claude-opus-5-5"), "Opus 5.5");
     }
 
     #[test]
+    fn current_claude_release_pricing() {
+        for m in ["claude-fable-5-2", "claude-mythos-5-2", "claude-fable-5-2[1m]"] {
+            assert_eq!(claude_pricing(m, TODAY, 0), (8.0, 10.0, 0.20, 40.0), "{m}");
+        }
+        assert_eq!(claude_pricing("claude-opus-5-6", TODAY, 0), (4.0, 5.0, 0.20, 20.0));
+        for m in ["claude-sonnet-5-5", "claude-sonnet-5-6"] {
+            assert_eq!(claude_pricing(m, TODAY, 0), (2.0, 2.5, 0.10, 10.0), "{m}");
+        }
+    }
+
+    /// An entry with the given usage; `cache_creation_1h` is part of `cache_creation`.
+    fn entry(
+        provider: &str,
+        model: &str,
+        input: u64,
+        cache_creation: u64,
+        cache_creation_1h: u64,
+        cache_read: u64,
+        output: u64,
+    ) -> Entry {
+        Entry {
+            provider: provider.into(),
+            dedup_key: String::new(),
+            model: model.into(),
+            date: TODAY.into(),
+            timestamp: String::new(),
+            session_id: String::new(),
+            project_path: String::new(),
+            input,
+            output,
+            cache_creation,
+            cache_creation_1h,
+            cache_read,
+        }
+    }
+
+    fn assert_cost(e: Entry, expected: f64) {
+        let cost = entry_cost(&e);
+        assert!((cost - expected).abs() < 1e-9, "{}: {cost} != {expected}", e.model);
+    }
+
+    #[test]
+    fn haiku_5_5_prices_by_prompt_size() {
+        const HAIKU: &str = "claude-haiku-5-5";
+        // Exactly 100K stays in the lower tier.
+        assert_cost(entry(CLAUDE, HAIKU, 100_000, 0, 0, 0, 10_000), 0.015);
+        // Cached tokens count toward the prompt size.
+        assert_cost(entry(CLAUDE, HAIKU, 1_000, 0, 0, 100_000, 10_000), 0.0305);
+        // OpenCode entries are session totals, so they stay in the lower tier.
+        assert_cost(
+            entry(OPENCODE, "anthropic/claude-haiku-5-5", 1_000_000, 0, 0, 0, 0),
+            0.10,
+        );
+        // Haiku 4.5 has no tiers.
+        assert_cost(entry(CLAUDE, "claude-haiku-4-5", 1_000_000, 0, 0, 0, 0), 1.0);
+    }
+
+    #[test]
+    fn one_hour_cache_writes_cost_twice_the_input_rate() {
+        const M: u64 = 1_000_000;
+        // 1M at the 5-minute rate ($5) + 2M at the 1-hour rate ($8).
+        assert_cost(entry(CLAUDE, "claude-opus-5-5", 0, 3 * M, 2 * M, 0, 0), 21.0);
+        assert_cost(entry(CLAUDE, "claude-opus-5-5", 0, M, 0, 0, 0), 5.0);
+        assert_cost(entry(CLAUDE, "claude-haiku-5-5", 0, 200_000, 200_000, 0, 0), 0.20);
+    }
+
+    #[test]
+    fn parses_cache_write_durations() {
+        let path = std::env::temp_dir().join(format!("token-tracker-{}.jsonl", std::process::id()));
+        let line = |id: &str, breakdown: &str| {
+            format!(
+                r#"{{"requestId":"{id}","message":{{"id":"{id}","model":"claude-opus-5-5","usage":{{"input_tokens":1,"cache_creation_input_tokens":30{breakdown}}}}}}}"#
+            )
+        };
+        let body = [
+            line("split", r#","cache_creation":{"ephemeral_5m_input_tokens":10,"ephemeral_1h_input_tokens":20}"#),
+            line("absent", ""),
+            line("oversized", r#","cache_creation":{"ephemeral_1h_input_tokens":99}"#),
+        ]
+        .join("\n");
+        std::fs::write(&path, body).unwrap();
+        let entries = parse_claude_file(&path);
+        std::fs::remove_file(&path).unwrap();
+        let writes: Vec<_> = entries
+            .iter()
+            .map(|e| (e.cache_creation, e.cache_creation_1h))
+            .collect();
+        assert_eq!(writes, [(30, 20), (30, 0), (30, 30)]);
+    }
+
+    #[test]
     fn claude_display_names() {
+        assert_eq!(claude_display_name("claude-fable-5-2"), "Fable 5.2");
+        assert_eq!(claude_display_name("claude-opus-5-6"), "Opus 5.6");
+        assert_eq!(claude_display_name("claude-sonnet-5-6"), "Sonnet 5.6");
+        assert_eq!(claude_display_name("claude-haiku-5-5"), "Haiku 5.5");
         assert_eq!(claude_display_name("claude-opus-4-8"), "Opus 4.8");
         assert_eq!(claude_display_name("claude-opus-5"), "Opus 5");
         assert_eq!(claude_display_name("claude-sonnet-5"), "Sonnet 5");
@@ -1264,16 +1402,23 @@ mod tests {
 
     #[test]
     fn openai_pricing_by_tier() {
-        const NOW: &str = "2026-09-24";
+        const NOW: &str = "2026-12-22";
+        assert_eq!(openai_pricing("gpt-6.3-astra", NOW), (8.0, 0.0, 0.40, 40.0));
+        assert_eq!(openai_pricing("gpt-6.2-astra", NOW), (8.0, 0.0, 0.40, 40.0));
+        assert_eq!(openai_pricing("gpt-6.2-sol", NOW), (2.0, 0.0, 0.10, 10.0));
+        assert_eq!(openai_pricing("gpt-6.1-sol", NOW), (2.0, 0.0, 0.10, 10.0));
+        assert_eq!(openai_pricing("gpt-6.1-terra", NOW), (1.0, 0.0, 0.05, 5.0));
+        assert_eq!(openai_pricing("gpt-6.2-cyber", NOW), (40.0, 0.0, 2.0, 200.0));
+        assert_eq!(openai_pricing("gpt-6-cyber", NOW), (20.0, 0.0, 2.0, 100.0));
         assert_eq!(openai_pricing("gpt-6-astra", NOW), (10.0, 0.0, 1.0, 50.0));
         assert_eq!(openai_pricing("gpt-6-sol", NOW), (2.0, 0.0, 0.20, 10.0));
         assert_eq!(openai_pricing("gpt-6-luna", NOW), (0.10, 0.0, 0.01, 0.50));
-        assert_eq!(openai_pricing("gpt-5.6-sol", NOW), (4.0, 0.0, 0.40, 20.0));
+        assert_eq!(openai_pricing("gpt-5.6-sol", NOW), (5.0, 0.0, 0.50, 30.0));
         assert_eq!(openai_pricing("gpt-5.6-terra", NOW), (2.0, 0.0, 0.20, 12.0));
         assert_eq!(openai_pricing("gpt-5.6-luna", NOW), (0.20, 0.0, 0.02, 1.20));
         assert_eq!(openai_pricing("gpt-5.6-cyber", NOW), (12.50, 0.0, 1.25, 75.0));
         // The bare 5.6 alias routes to Sol.
-        assert_eq!(openai_pricing("gpt-5.6", NOW), (4.0, 0.0, 0.40, 20.0));
+        assert_eq!(openai_pricing("gpt-5.6", NOW), (5.0, 0.0, 0.50, 30.0));
         assert_eq!(openai_pricing("gpt-5.4-mini", NOW), (0.75, 0.0, 0.075, 4.50));
         assert_eq!(openai_pricing("gpt-5.3-codex", NOW), (1.75, 0.0, 0.175, 14.0));
         // Pro models have no cached-input discount.
@@ -1283,6 +1428,7 @@ mod tests {
         assert_eq!(openai_pricing("gpt-5-codex", NOW), (1.25, 0.0, 0.125, 10.0));
         assert_eq!(openai_pricing("o3-mini", NOW), (1.10, 0.0, 0.55, 4.40));
         assert_eq!(openai_pricing("gpt-4o", NOW), (2.5, 0.0, 1.25, 10.0));
+        assert_eq!(openai_pricing("gpt-4o-mini", NOW), (0.15, 0.0, 0.075, 0.60));
         assert_eq!(openai_pricing("mystery-model", NOW), (0.0, 0.0, 0.0, 0.0));
     }
 
@@ -1293,11 +1439,16 @@ mod tests {
         assert_eq!(openai_pricing("gpt-5.6-luna", "2026-07-30"), (0.20, 0.0, 0.02, 1.20));
         assert_eq!(openai_pricing("gpt-5.6-terra", "2026-07-29"), (2.50, 0.0, 0.25, 15.0));
         assert_eq!(openai_pricing("gpt-5.6-terra", "2026-07-30"), (2.0, 0.0, 0.20, 12.0));
-        // Sol cut on 2026-08-21.
-        assert_eq!(openai_pricing("gpt-5.6-sol", "2026-08-20"), (5.0, 0.0, 0.50, 30.0));
-        assert_eq!(openai_pricing("gpt-5.6-sol", "2026-08-21"), (4.0, 0.0, 0.40, 20.0));
-        // No date -> current rate.
-        assert_eq!(openai_pricing("gpt-5.6-sol", ""), (4.0, 0.0, 0.40, 20.0));
+        // Sol was discounted from 2026-08-21 through 2026-11-30; the bare alias
+        // follows it. No date -> current rate.
+        for m in ["gpt-5.6-sol", "gpt-5.6"] {
+            for day in ["2026-08-20", "2026-12-01", ""] {
+                assert_eq!(openai_pricing(m, day), (5.0, 0.0, 0.50, 30.0), "{m} {day}");
+            }
+            for day in ["2026-08-21", "2026-11-30"] {
+                assert_eq!(openai_pricing(m, day), (4.0, 0.0, 0.40, 20.0), "{m} {day}");
+            }
+        }
     }
 
     #[test]

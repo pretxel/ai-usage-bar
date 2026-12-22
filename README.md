@@ -42,8 +42,8 @@ No network, no telemetry. Everything is parsed locally on disk.
 - **Range** — All time / 30 / 15 / 7 days.
 - **Estimated spend / today / avg per day / tokens / messages / sessions** —
   six headline stat cards; the tokens card shows how much was served from cache.
-- **Spend by model** — horizontal bars per model (Opus 5.5, Fable 5.1, Sonnet 5,
-  GPT-6 Sol, Haiku 4.5…) with inline token mini-bars showing input / output /
+- **Spend by model** — horizontal bars per model (Opus 5.6, Fable 5.2, Sonnet 5.6,
+  GPT-6.3 Astra, Haiku 5.5…) with inline token mini-bars showing input / output /
   cache-write / cache-read. Shows the top 8, with a toggle for the rest.
 - **Token composition** and **Tokens by provider** — stacked bars comparing
   token types overall and per source.
@@ -143,8 +143,8 @@ collect_entries()   # walk dirs, parse files in parallel (rayon)
 dedup by Entry.dedup_key         # c:{requestId}:{messageId} | x:{path}#{idx} | o:{sessionId}
 
 pricing()                        # (input, cache_write, cache_read, output) USD per 1M tokens
-    ├── claude_pricing()         # version-aware: Opus 3/4.x/5/5.5, Fable & Mythos 5.x, Sonnet, Haiku
-    └── openai_pricing()         # tiers + dated price cuts: GPT-6, GPT-5.6, 5.5 … 4o, o-series
+    ├── claude_pricing()         # version-aware: Opus, Fable & Mythos, Sonnet, Haiku; Haiku 5.5 by prompt size
+    └── openai_pricing()         # tiers + dated price changes: GPT-6.x, GPT-5.6, 5.5 … 4o, o-series
 
 build_report() → UsageReport     # aggregates by model / day / project over the filter window
 ```
@@ -179,15 +179,20 @@ field in `lib.rs` → add the matching `camelCase` field here.
 
 ## Pricing
 
-Estimates use public list pricing (USD per 1M tokens). Pricing functions in
+Estimates use public list pricing (USD per 1M tokens), last checked on
+2026-12-22. Pricing functions in
 `src-tauri/src/lib.rs`:
 
-- `claude_pricing(model, date)` — version-aware (Opus 5.5 vs 5 / 4.5+ vs
-  legacy Opus, Fable/Mythos 5.1 cache-read rate, Sonnet 5, Haiku 3 vs 4.5).
+- `claude_pricing(model, date, prompt_tokens)` — version-aware (Opus 5.5+ vs
+  5 / 4.5+ vs legacy Opus, Fable/Mythos 5.2 vs 5.1 vs 5, Sonnet 5.5+ vs 5 vs 4.x,
+  Haiku 5.5 vs 4.5 vs 3). Haiku 5.5 costs more for prompts over 100K tokens.
   Handles context-window tags such as `claude-opus-5-5[1m]`.
-- `openai_pricing(model, date)` — tier-based (GPT-6 Astra/Sol/Luna, GPT-5.6
+- `entry_cost(entry)` — applies the rates, billing Claude 1-hour cache writes at
+  2x the input rate.
+- `openai_pricing(model, date)` — tier-based (GPT-6.3 Astra, GPT-6.2
+  Astra/Sol/Cyber, GPT-6.1 Sol/Terra, GPT-6 Astra/Sol/Luna/Cyber, GPT-5.6
   Sol/Terra/Luna/Cyber, 5.5, 5.4, 5.3 Codex, 5.2, 5.1, Pro models, 4.1, 4o,
-  o-series). Price cuts are dated, so older entries keep the rate in effect
+  o-series). Price changes are dated, so older entries keep the rate in effect
   when they were logged.
 - `opencode_pricing(model, date)` — extracts provider ID from
   `<providerID>/<model>` format and dispatches to the appropriate pricing
